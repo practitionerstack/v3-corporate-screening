@@ -22,11 +22,6 @@ class ReportProtector:
 
     @staticmethod
     def create_encrypted_zip_package(files: Dict[str, bytes], password: str) -> bytes:
-        """
-        Creates a genuine AES-256 encrypted ZIP archive using pyzipper.
-        files: dict mapping filename -> file_bytes
-        password: str password for encryption
-        """
         if not password:
             raise ValueError("Password is required for encrypted ZIP package export.")
 

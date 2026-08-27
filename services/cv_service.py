@@ -13,24 +13,41 @@ class CVService:
         certifications = cls._extract_certifications(text)
         education = cls._extract_education(text)
 
+        # Build clean scoring payload (without direct identifiers)
+        scoring_payload_text = cls.strip_direct_identifiers(text, name, email, phone)
+
         return {
             "candidate_name": name,
             "email": email,
             "phone": phone,
             "raw_text": text,
+            "scoring_payload_text": scoring_payload_text,
             "skills": skills,
             "certifications": certifications,
             "education": education
         }
 
+    @classmethod
+    def strip_direct_identifiers(cls, text: str, name: str, email: str, phone: str) -> str:
+        clean = text
+        if name and len(name) > 2:
+            clean = clean.replace(name, "[CANDIDATE_NAME]")
+        if email:
+            clean = clean.replace(email, "[CANDIDATE_EMAIL]")
+        if phone:
+            clean = clean.replace(phone, "[CANDIDATE_PHONE]")
+
+        # Strip standard email/phone regex
+        clean = re.sub(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', '[ANONYMIZED_EMAIL]', clean)
+        clean = re.sub(r'(\+?\d{1,3}[\s-]?)?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{4,6}', '[ANONYMIZED_PHONE]', clean)
+        return clean
+
     @staticmethod
     def _extract_candidate_name(lines: List[str]) -> str:
         if not lines:
             return "Unknown Candidate"
-        # First non-header line that looks like a name
         for line in lines[:5]:
             if len(line) < 50 and not any(k in line.lower() for k in ["curriculum", "resume", "cv", "email", "phone", "profile", "summary"]):
-                # Clean title words
                 clean = re.sub(r'^(Dr\.|Mr\.|Mrs\.|Ms\.|Prof\.)\s*', '', line, flags=re.IGNORECASE).strip()
                 if clean:
                     return clean

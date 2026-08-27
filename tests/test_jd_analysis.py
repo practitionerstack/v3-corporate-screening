@@ -17,7 +17,7 @@ def test_extract_requirements():
     reqs = JDService.extract_requirements(jd_text)
     assert len(reqs) >= 4
     categories = [r['category'] for r in reqs]
-    assert 'REQUIRED' in categories
+    assert 'KNOCKOUT' in categories or 'REQUIRED' in categories
     assert 'PREFERRED' in categories
 
 def test_synonym_normalization():

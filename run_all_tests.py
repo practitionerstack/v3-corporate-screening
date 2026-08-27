@@ -1,6 +1,6 @@
 import sys
 import os
-import unittest
+import tempfile
 
 from tests.test_extraction import test_extract_txt, test_extract_pdf, test_extract_docx, test_empty_file, test_sha256_duplicate_detection
 from tests.test_jd_analysis import test_extract_requirements, test_synonym_normalization
@@ -10,6 +10,7 @@ from tests.test_auth import test_auth_workflow
 from tests.test_reports import test_reports_generation, test_report_pdf_encryption, test_report_aes_zip_protection
 from tests.test_anonymization import test_cv_anonymization
 from tests.test_50_cv_batch import test_full_50_cv_batch_screening
+from tests.test_end_to_end_batch import test_genuine_end_to_end_batch
 
 class TestTmpPath:
     def __init__(self, path):
@@ -18,7 +19,7 @@ class TestTmpPath:
         return os.path.join(self.path, other)
 
 def run():
-    print("=== RUNNING ALL UNIT & INTEGRATION TESTS ===")
+    print("=== RUNNING ALL V3.1 HARDENING UNIT & END-TO-END TESTS ===")
     test_extract_txt()
     print("✓ test_extract_txt passed")
     test_extract_pdf(None)
@@ -45,7 +46,6 @@ def run():
     test_knockout_failure()
     print("✓ test_knockout_failure passed")
 
-    import tempfile
     with tempfile.TemporaryDirectory() as tmpdir:
         test_auth_workflow(TestTmpPath(tmpdir))
     print("✓ test_auth_workflow passed")
@@ -64,7 +64,11 @@ def run():
         test_full_50_cv_batch_screening(TestTmpPath(tmpdir))
     print("✓ test_full_50_cv_batch_screening passed")
 
-    print("\nALL 17 TEST CASES PASSED SUCCESSFULLY!")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        test_genuine_end_to_end_batch(TestTmpPath(tmpdir))
+    print("✓ test_genuine_end_to_end_batch passed")
+
+    print("\nALL 18 TEST CASES PASSED SUCCESSFULLY!")
 
 if __name__ == "__main__":
     run()

@@ -1,6 +1,7 @@
 import sqlite3
 import json
 import os
+import time
 from typing import Optional, List, Dict, Any
 
 class DatabaseService:
@@ -30,6 +31,7 @@ class DatabaseService:
                 session_token TEXT PRIMARY KEY,
                 username TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                expires_at REAL NOT NULL,
                 FOREIGN KEY (username) REFERENCES users(username)
             )
             """)
@@ -38,13 +40,30 @@ class DatabaseService:
             CREATE TABLE IF NOT EXISTS batches (
                 batch_id TEXT PRIMARY KEY,
                 jd_text TEXT NOT NULL,
-                jd_requirements TEXT NOT NULL,
+                original_requirements TEXT NOT NULL,
+                approved_requirements TEXT NOT NULL,
                 status TEXT DEFAULT 'PROCESSING',
                 total_files INTEGER DEFAULT 0,
                 processed_files INTEGER DEFAULT 0,
                 failed_files INTEGER DEFAULT 0,
                 duplicate_files INTEGER DEFAULT 0,
+                skipped_files INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """)
+
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS batch_items (
+                item_id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                file_type TEXT NOT NULL,
+                status TEXT DEFAULT 'PENDING',
+                error_reason TEXT,
+                original_file_hash TEXT,
+                original_filename TEXT,
+                FOREIGN KEY (batch_id) REFERENCES batches(batch_id)
             )
             """)
 
@@ -62,10 +81,35 @@ class DatabaseService:
                 overall_score REAL DEFAULT 0.0,
                 knockout_failed INTEGER DEFAULT 0,
                 rank_order INTEGER DEFAULT 0,
+                is_duplicate INTEGER DEFAULT 0,
+                duplicate_of TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (batch_id) REFERENCES batches(batch_id)
             )
             """)
+
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS criteria_audit (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT NOT NULL,
+                version INTEGER DEFAULT 1,
+                approved_by TEXT NOT NULL,
+                criteria_json TEXT NOT NULL,
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """)
+
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS processing_issues (
+                issue_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                issue_type TEXT NOT NULL,
+                description TEXT NOT NULL,
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """)
+
             conn.commit()
 
     def has_any_user(self) -> bool:
@@ -94,23 +138,30 @@ class DatabaseService:
         except sqlite3.IntegrityError:
             return False
 
-    def save_session(self, username: str, session_token: str):
+    def save_session(self, username: str, session_token: str, expires_at: float):
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "INSERT OR REPLACE INTO sessions (session_token, username) VALUES (?, ?)",
-                (session_token, username)
+                "INSERT OR REPLACE INTO sessions (session_token, username, expires_at) VALUES (?, ?, ?)",
+                (session_token, username, expires_at)
             )
             conn.commit()
 
     def validate_session(self, username: str, session_token: str) -> bool:
+        now = time.time()
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT COUNT(*) FROM sessions WHERE session_token = ? AND username = ?",
+                "SELECT expires_at FROM sessions WHERE session_token = ? AND username = ?",
                 (session_token, username)
             )
-            return cursor.fetchone()[0] > 0
+            row = cursor.fetchone()
+            if not row:
+                return False
+            if row['expires_at'] < now:
+                self.delete_session(session_token)
+                return False
+            return True
 
     def delete_session(self, session_token: str):
         with self._get_connection() as conn:
@@ -118,24 +169,24 @@ class DatabaseService:
             cursor.execute("DELETE FROM sessions WHERE session_token = ?", (session_token,))
             conn.commit()
 
-    def create_batch(self, batch_id: str, jd_text: str, jd_requirements: List[Dict[str, Any]], total_files: int):
+    def create_batch(self, batch_id: str, jd_text: str, original_reqs: List[Dict[str, Any]], approved_reqs: List[Dict[str, Any]], total_files: int):
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                """INSERT INTO batches (batch_id, jd_text, jd_requirements, total_files)
-                   VALUES (?, ?, ?, ?)""",
-                (batch_id, jd_text, json.dumps(jd_requirements), total_files)
+                """INSERT INTO batches (batch_id, jd_text, original_requirements, approved_requirements, total_files)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (batch_id, jd_text, json.dumps(original_reqs), json.dumps(approved_reqs), total_files)
             )
             conn.commit()
 
-    def update_batch_progress(self, batch_id: str, processed: int, failed: int, duplicates: int, status: str = 'PROCESSING'):
+    def update_batch_progress(self, batch_id: str, processed: int, failed: int, duplicates: int, skipped: int, status: str = 'PROCESSING'):
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """UPDATE batches
-                   SET processed_files = ?, failed_files = ?, duplicate_files = ?, status = ?
+                   SET processed_files = ?, failed_files = ?, duplicate_files = ?, skipped_files = ?, status = ?
                    WHERE batch_id = ?""",
-                (processed, failed, duplicates, status, batch_id)
+                (processed, failed, duplicates, skipped, status, batch_id)
             )
             conn.commit()
 
@@ -147,16 +198,33 @@ class DatabaseService:
             if not row:
                 return None
             data = dict(row)
-            data['jd_requirements'] = json.loads(data['jd_requirements'])
+            data['original_requirements'] = json.loads(data['original_requirements']) if data.get('original_requirements') else []
+            data['approved_requirements'] = json.loads(data['approved_requirements']) if data.get('approved_requirements') else []
+            data['jd_requirements'] = data['approved_requirements']
             return data
+
+    def add_processing_issue(self, batch_id: str, filename: str, issue_type: str, description: str):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO processing_issues (batch_id, filename, issue_type, description) VALUES (?, ?, ?, ?)",
+                (batch_id, filename, issue_type, description)
+            )
+            conn.commit()
+
+    def get_processing_issues(self, batch_id: str) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM processing_issues WHERE batch_id = ?", (batch_id,))
+            return [dict(r) for r in cursor.fetchall()]
 
     def save_candidate_result(self, candidate_data: Dict[str, Any]):
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """INSERT OR REPLACE INTO candidates
-                   (candidate_id, batch_id, filename, file_hash, file_type, extraction_status, error_reason, parsed_data, evaluation_data, overall_score, knockout_failed, rank_order)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (candidate_id, batch_id, filename, file_hash, file_type, extraction_status, error_reason, parsed_data, evaluation_data, overall_score, knockout_failed, rank_order, is_duplicate, duplicate_of)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     candidate_data['candidate_id'],
                     candidate_data['batch_id'],
@@ -169,15 +237,20 @@ class DatabaseService:
                     json.dumps(candidate_data.get('evaluation_data', {})),
                     candidate_data.get('overall_score', 0.0),
                     1 if candidate_data.get('knockout_failed') else 0,
-                    candidate_data.get('rank_order', 0)
+                    candidate_data.get('rank_order', 0),
+                    1 if candidate_data.get('is_duplicate') else 0,
+                    candidate_data.get('duplicate_of')
                 )
             )
             conn.commit()
 
-    def get_batch_candidates(self, batch_id: str) -> List[Dict[str, Any]]:
+    def get_batch_candidates(self, batch_id: str, include_duplicates: bool = False) -> List[Dict[str, Any]]:
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM candidates WHERE batch_id = ? ORDER BY rank_order ASC, overall_score DESC", (batch_id,))
+            if include_duplicates:
+                cursor.execute("SELECT * FROM candidates WHERE batch_id = ? ORDER BY rank_order ASC, overall_score DESC", (batch_id,))
+            else:
+                cursor.execute("SELECT * FROM candidates WHERE batch_id = ? AND is_duplicate = 0 ORDER BY rank_order ASC, overall_score DESC", (batch_id,))
             rows = cursor.fetchall()
             results = []
             for r in rows:
@@ -187,5 +260,6 @@ class DatabaseService:
                 if item['evaluation_data']:
                     item['evaluation_data'] = json.loads(item['evaluation_data'])
                 item['knockout_failed'] = bool(item['knockout_failed'])
+                item['is_duplicate'] = bool(item['is_duplicate'])
                 results.append(item)
             return results

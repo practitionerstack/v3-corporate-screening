@@ -1,17 +1,23 @@
 import re
-from typing import List, Dict, Any
-from config.settings import DEFAULT_WEIGHT_REQUIRED, DEFAULT_WEIGHT_PREFERRED, MANDATORY_SCORE_WEIGHT, PREFERRED_SCORE_WEIGHT, EVIDENCE_MULTIPLIERS
+from typing import List, Dict, Any, Tuple
+from config.settings import DEFAULT_WEIGHT_REQUIRED, DEFAULT_WEIGHT_PREFERRED, DEFAULT_WEIGHT_KNOCKOUT, MANDATORY_SCORE_WEIGHT, PREFERRED_SCORE_WEIGHT
 from services.experience_engine import ExperienceEngine
 
 class MatchingEngine:
     @classmethod
     def evaluate_candidate(cls, candidate_parsed: Dict[str, Any], jd_requirements: List[Dict[str, Any]]) -> Dict[str, Any]:
-        cv_text = candidate_parsed.get("raw_text", "")
+        # Use scoring payload text if available (direct identifiers stripped)
+        cv_text = candidate_parsed.get("scoring_payload_text", candidate_parsed.get("raw_text", ""))
         cv_text_lower = cv_text.lower()
 
-        # Calculate experience
-        date_ranges = ExperienceEngine.extract_date_ranges(cv_text)
-        exp_years, exp_excerpts, exp_confidence = ExperienceEngine.calculate_total_experience_years(date_ranges)
+        # Date entries with context
+        date_entries = ExperienceEngine.extract_date_ranges_with_context(cv_text)
+        total_exp_years, _, _ = ExperienceEngine.calculate_experience_years(date_entries)
+
+        # Relevant domain experience (e.g. medical / clinical practice)
+        rel_exp_years, rel_excerpts, rel_conf = ExperienceEngine.calculate_experience_years(
+            date_entries, domain_keywords=["medical", "clinical", "doctor", "hospital", "clinic", "gp", "general practitioner", "primary care", "officer"]
+        )
 
         audit_items = []
         mandatory_max = 0.0
@@ -27,11 +33,13 @@ class MatchingEngine:
             req_id = req.get("id", "")
             req_name = req.get("name", "")
             norm_name = req.get("normalized_name", req_name.lower())
-            category = req.get("category", "REQUIRED").upper()
-            weight = float(req.get("weight", DEFAULT_WEIGHT_REQUIRED if category != "PREFERRED" else DEFAULT_WEIGHT_PREFERRED))
+            category = req.get("category", req.get("suggested_category", "REQUIRED")).upper()
+            req_type = req.get("type", "skill").lower()
 
-            ev_level, ev_type, ev_text, points_multiplier, conf = cls._find_evidence(
-                req_name, norm_name, req.get("type", "skill"), cv_text, cv_text_lower, exp_years, exp_excerpts
+            weight = float(req.get("weight", DEFAULT_WEIGHT_KNOCKOUT if category == "KNOCKOUT" else (DEFAULT_WEIGHT_REQUIRED if category == "REQUIRED" else DEFAULT_WEIGHT_PREFERRED)))
+
+            ev_level, ev_type, ev_text, points_multiplier, conf = cls._evaluate_type_specific_evidence(
+                req_name, norm_name, req_type, cv_text, cv_text_lower, total_exp_years, rel_exp_years, rel_excerpts
             )
 
             earned_points = weight * points_multiplier
@@ -43,7 +51,7 @@ class MatchingEngine:
                 mandatory_earned += earned_points
                 if category == "KNOCKOUT" and points_multiplier < 0.70:
                     knockout_failed = True
-                    knockout_reasons.append(f"Failed knockout requirement: {req_name}")
+                    knockout_reasons.append(f"Failed knockout requirement: '{req_name}' (Status: {ev_type})")
             else: # PREFERRED
                 preferred_max += weight
                 preferred_earned += earned_points
@@ -52,6 +60,7 @@ class MatchingEngine:
                 "req_id": req_id,
                 "requirement": req_name,
                 "category": category,
+                "type": req_type,
                 "weight": weight,
                 "jd_source_excerpt": req.get("source_excerpt", ""),
                 "cv_evidence": ev_text if ev_text else "No supporting evidence extracted from CV.",
@@ -82,46 +91,94 @@ class MatchingEngine:
             "knockout_failed": knockout_failed,
             "knockout_reasons": knockout_reasons,
             "confidence": avg_confidence,
-            "exp_years": exp_years,
+            "total_exp_years": total_exp_years,
+            "relevant_exp_years": rel_exp_years,
             "audit_items": audit_items
         }
 
     @classmethod
-    def _find_evidence(cls, req_name: str, norm_name: str, req_type: str, cv_text: str, cv_text_lower: str, exp_years: float, exp_excerpts: List[str]):
+    def _evaluate_type_specific_evidence(
+        cls, req_name: str, norm_name: str, req_type: str, cv_text: str, cv_text_lower: str, total_exp: float, rel_exp: float, rel_excerpts: List[str]
+    ) -> Tuple[str, str, str, float, float]:
         req_lower = req_name.lower()
 
-        # 1. Experience-based requirement evaluation
-        if req_type == "experience" or "year" in req_lower or "experience" in req_lower:
+        # Check explicit negative evidence (disqualifying or disclaimed)
+        if any(neg in cv_text_lower for neg in ["no mbbs", "no mdcn", "unregistered", "missing degree", "no medical license", "non-medical background"]):
+            if any(k in req_lower for k in ["mbbs", "mdcn", "medical degree", "license"]):
+                snippet = cls._find_surrounding_text(cv_text, "no ")
+                return "NEGATIVE", "Explicit Negative Evidence", f"CV disclaims requirement or indicates lack of qualification: {snippet}", 0.0, 0.95
+
+        # Type-specific evaluation
+        if req_type == "certification" or "license" in req_lower or "mdcn" in req_lower:
+            # Strict certification / licence evaluation
+            if "mdcn" in req_lower or "license" in req_lower:
+                if any(k in cv_text_lower for k in ["mdcn", "medical and dental council", "practicing license", "full registration"]):
+                    snippet = cls._find_surrounding_text(cv_text, "mdcn") or cls._find_surrounding_text(cv_text, "license")
+                    return "DIRECT", "Verified Licence Evidence", snippet, 1.0, 0.95
+                else:
+                    return "NOT_DEMONSTRATED", "No Licence Evidence", "No valid medical council registration or practicing license evidence found.", 0.0, 0.90
+
+            if "nysc" in req_lower:
+                if "nysc" in cv_text_lower or "discharge" in cv_text_lower or "exemption" in cv_text_lower:
+                    snippet = cls._find_surrounding_text(cv_text, "nysc")
+                    return "DIRECT", "Verified NYSC Evidence", snippet, 1.0, 0.95
+                else:
+                    return "NOT_DEMONSTRATED", "No NYSC Evidence", "No NYSC discharge or exemption certificate evidence found.", 0.0, 0.90
+
+            if "bls" in req_lower or "acls" in req_lower or "pals" in req_lower:
+                cert_key = "bls" if "bls" in req_lower else ("acls" if "acls" in req_lower else "pals")
+                if cert_key in cv_text_lower or "life support" in cv_text_lower:
+                    snippet = cls._find_surrounding_text(cv_text, cert_key)
+                    return "DIRECT", "Direct Certification Match", snippet, 1.0, 0.95
+                else:
+                    return "NOT_DEMONSTRATED", "No Certification Found", f"No {cert_key.upper()} certification mentioned in CV.", 0.0, 0.90
+
+        elif req_type == "education" or "degree" in req_lower or "mbbs" in req_lower:
+            if "mbbs" in req_lower or "degree" in req_lower or "medical" in req_lower:
+                if any(k in cv_text_lower for k in ["mbbs", "mb.chb", "m.b.b.s", "bachelor of medicine"]):
+                    snippet = cls._find_surrounding_text(cv_text, "mbbs") or cls._find_surrounding_text(cv_text, "bachelor")
+                    return "DIRECT", "Verified Degree Evidence", snippet, 1.0, 0.95
+                else:
+                    return "NOT_DEMONSTRATED", "No Degree Evidence", "No MBBS or equivalent medical degree found in CV.", 0.0, 0.95
+
+        elif req_type == "experience" or "year" in req_lower or "experience" in req_lower:
             req_years = cls._extract_required_years(req_name)
             if req_years > 0:
-                if exp_years >= req_years:
-                    excerpt_str = "; ".join(exp_excerpts) if exp_excerpts else f"{exp_years} years dated experience found"
-                    return "DIRECT", "Direct Dated Evidence", f"Calculated {exp_years} years experience ({excerpt_str}) meeting requirement of {req_years}+ years.", 1.0, 0.95
-                elif exp_years > 0:
-                    return "WEAK", "Partial Dated Evidence", f"Calculated {exp_years} years experience vs required {req_years}+ years.", 0.40, 0.70
+                if rel_exp >= req_years:
+                    exc_str = "; ".join(rel_excerpts) if rel_excerpts else f"{rel_exp} years relevant experience"
+                    return "DIRECT", "Direct Relevant Experience", f"Calculated {rel_exp} years domain-relevant experience ({exc_str}) meeting {req_years}+ years requirement.", 1.0, 0.95
+                elif total_exp >= req_years:
+                    return "WEAK", "General Unrelated Experience", f"Total career duration is {total_exp} years, but relevant domain experience is only {rel_exp} years vs required {req_years}+ years.", 0.40, 0.80
+                elif rel_exp > 0:
+                    return "WEAK", "Partial Relevant Experience", f"Calculated {rel_exp} years relevant experience vs required {req_years}+ years.", 0.40, 0.70
 
-        # 2. Exact match in CV text
+        elif req_type == "location" or "lagos" in req_lower:
+            if "lagos" in cv_text_lower or "ikeja" in cv_text_lower or "yaba" in cv_text_lower or "surulere" in cv_text_lower or "lekki" in cv_text_lower or "victoria island" in cv_text_lower:
+                snippet = cls._find_surrounding_text(cv_text, "lagos")
+                return "DIRECT", "Explicit Location Match", snippet, 1.0, 0.95
+            else:
+                return "NOT_DEMONSTRATED", "No Location Evidence", "CV does not specify residency or location in Lagos.", 0.0, 0.85
+
+        # Fallback to general keyword / synonym matching
         if req_lower in cv_text_lower:
             snippet = cls._find_surrounding_text(cv_text, req_lower)
-            return "DIRECT", "Direct Evidence", snippet, 1.0, 0.95
+            return "DIRECT", "Direct Keyword Match", snippet, 1.0, 0.95
 
-        # 3. Normalized / Synonym match
         if norm_name and norm_name in cv_text_lower:
             snippet = cls._find_surrounding_text(cv_text, norm_name)
             return "STRONG", "Validated Synonym Match", snippet, 0.85, 0.90
 
-        # 4. Multi-word keyword subset match
         words = [w for w in re.findall(r'\b\w{4,}\b', req_lower) if w not in ["with", "have", "must", "from", "that", "this", "year", "years", "degree", "required", "preferred"]]
         if words:
-            matched_words = [w for w in words if w in cv_text_lower]
-            if len(matched_words) == len(words) and len(words) > 1:
-                snippet = cls._find_surrounding_text(cv_text, matched_words[0])
+            matched = [w for w in words if w in cv_text_lower]
+            if len(matched) == len(words) and len(words) > 1:
+                snippet = cls._find_surrounding_text(cv_text, matched[0])
                 return "STRONG", "Strong Contextual Match", snippet, 0.85, 0.85
-            elif len(matched_words) >= max(1, len(words) // 2):
-                snippet = cls._find_surrounding_text(cv_text, matched_words[0])
+            elif len(matched) >= max(1, len(words) // 2):
+                snippet = cls._find_surrounding_text(cv_text, matched[0])
                 return "PRESENT", "Present Mention", snippet, 0.70, 0.75
 
-        return "NOT_DEMONSTRATED", "No Evidence Found", "No supporting evidence found in CV text.", 0.0, 0.90
+        return "NOT_DEMONSTRATED", "Not Demonstrated", "No supporting evidence extracted from CV text.", 0.0, 0.90
 
     @staticmethod
     def _extract_required_years(text: str) -> float:

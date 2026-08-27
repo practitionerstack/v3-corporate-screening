@@ -45,10 +45,14 @@ def test_full_50_cv_batch_screening(tmp_path):
         processed_candidates.append({
             "candidate_id": f"CAND-{idx:03d}",
             "filename": filename,
+            "file_hash": extracted["file_hash"],
+            "file_type": extracted["file_type"],
+            "extraction_status": extracted["extraction_status"],
             "overall_score": eval_res["overall_score"],
             "knockout_failed": eval_res["knockout_failed"],
             "parsed_data": parsed_cv,
-            "evaluation_data": eval_res
+            "evaluation_data": eval_res,
+            "is_duplicate": False
         })
 
     assert len(processed_candidates) == 50

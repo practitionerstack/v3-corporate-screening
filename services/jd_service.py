@@ -1,5 +1,5 @@
 import re
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any
 
 SYNONYM_DICTIONARY = {
     "meta ads": ["facebook ads", "instagram ads", "meta advertising", "fb ads"],
@@ -7,8 +7,8 @@ SYNONYM_DICTIONARY = {
     "microsoft excel": ["excel", "ms excel", "spreadsheet", "spreadsheets"],
     "google workspace": ["g suite", "gsuite", "google apps"],
     "customer support": ["customer service", "client support", "client service"],
-    "mbbs": ["mbbs", "bachelor of medicine", "bachelor of surgery", "mb.chb", "m.b.b.s"],
-    "mdcn": ["medical and dental council of nigeria", "mdcn license", "mdcn registration", "medical council license"],
+    "mbbs": ["mbbs", "bachelor of medicine", "bachelor of surgery", "mb.chb", "m.b.b.s", "medical degree"],
+    "mdcn": ["medical and dental council of nigeria", "mdcn license", "mdcn registration", "mdcn full registration", "medical council license"],
     "nysc": ["national youth service corps", "nysc discharge certificate", "nysc exemption"],
     "bls": ["basic life support", "bls certification"],
     "acls": ["advanced cardiovascular life support", "advanced cardiac life support", "acls certification"],
@@ -40,15 +40,15 @@ class JDService:
         bullet_pattern = re.compile(r'^[\bullet\*\-\d+\.\)\>]+\s*(.+)$')
 
         category_headers = {
+            "KNOCKOUT": ["knockout", "non-negotiable", "mandatory requirements", "essential requirements", "disqualifying"],
             "REQUIRED": ["requirement", "requirements", "must have", "qualifications", "key responsibilities", "mandatory"],
-            "PREFERRED": ["preferred", "nice to have", "desirable", "bonus", "plus", "added advantage"],
-            "KNOCKOUT": ["knockout", "non-negotiable", "mandatory requirement", "essential requirement"]
+            "PREFERRED": ["preferred", "nice to have", "desirable", "bonus", "plus", "added advantage"]
         }
 
         for line in lines:
             line_lower = line.lower()
 
-            # Check for header category switches
+            # Check header
             is_header = False
             for cat, keywords in category_headers.items():
                 if any(kw in line_lower for kw in keywords) and len(line) < 60 and not bullet_pattern.match(line):
@@ -60,26 +60,31 @@ class JDService:
             if is_header:
                 continue
 
-            # Extract bullet items or short requirement sentences
             match = bullet_pattern.match(line)
             req_text = match.group(1).strip() if match else (line if len(line) < 120 and not line.endswith(':') else "")
 
             if req_text and len(req_text) > 5:
-                # Check for explicit knockout phrases in text
-                category = current_category
-                if any(k in req_text.lower() for k in ["must possess valid", "mandatory", "license required", "must be registered", "nysc discharge"]):
-                    if "prefer" not in req_text.lower() and "bonus" not in req_text.lower():
-                        category = "REQUIRED"
+                # Determine suggested classification
+                suggested_cat = current_category
+                req_text_lower = req_text.lower()
+
+                # Explicit knockout triggers in line text
+                if any(k in req_text_lower for k in ["mandatory", "knockout", "non-negotiable", "must possess valid", "license required", "must be registered", "nysc discharge", "degree required"]):
+                    if "prefer" not in req_text_lower and "bonus" not in req_text_lower:
+                        suggested_cat = "KNOCKOUT"
+                elif any(k in req_text_lower for k in ["prefer", "bonus", "desirable", "plus"]):
+                    suggested_cat = "PREFERRED"
 
                 req_name = cls._derive_requirement_name(req_text)
                 req_type = cls._determine_type(req_text)
-                weight = 4.0 if category in ["REQUIRED", "KNOCKOUT"] else 1.0
+                weight = 5.0 if suggested_cat == "KNOCKOUT" else (4.0 if suggested_cat == "REQUIRED" else 1.0)
 
                 requirements.append({
                     "id": f"REQ-{len(requirements)+1:03d}",
                     "name": req_name,
                     "normalized_name": cls.normalize_term(req_name),
-                    "category": category,
+                    "suggested_category": suggested_cat,
+                    "category": suggested_cat, # Default approved matches suggested
                     "type": req_type,
                     "weight": weight,
                     "source_section": current_section,
@@ -88,7 +93,6 @@ class JDService:
                     "provenance": "DETERMINISTIC_PARSER"
                 })
 
-        # Fallback if no structured bullet requirements found
         if not requirements and lines:
             for i, line in enumerate(lines[:10]):
                 if len(line) > 10:
@@ -97,6 +101,7 @@ class JDService:
                         "id": f"REQ-{i+1:03d}",
                         "name": req_name,
                         "normalized_name": cls.normalize_term(req_name),
+                        "suggested_category": "REQUIRED",
                         "category": "REQUIRED",
                         "type": cls._determine_type(line),
                         "weight": 4.0,
@@ -110,7 +115,6 @@ class JDService:
 
     @staticmethod
     def _derive_requirement_name(text: str) -> str:
-        # Take first short clause or full sentence up to 60 chars
         text_clean = re.sub(r'^[^\w]+', '', text).strip()
         parts = re.split(r'[,;:]', text_clean)
         name = parts[0].strip()
