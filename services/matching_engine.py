@@ -6,15 +6,13 @@ from services.experience_engine import ExperienceEngine
 class MatchingEngine:
     @classmethod
     def evaluate_candidate(cls, candidate_parsed: Dict[str, Any], jd_requirements: List[Dict[str, Any]]) -> Dict[str, Any]:
-        # Use scoring payload text if available (direct identifiers stripped)
         cv_text = candidate_parsed.get("scoring_payload_text", candidate_parsed.get("raw_text", ""))
         cv_text_lower = cv_text.lower()
 
-        # Date entries with context
         date_entries = ExperienceEngine.extract_date_ranges_with_context(cv_text)
         total_exp_years, _, _ = ExperienceEngine.calculate_experience_years(date_entries)
 
-        # Relevant domain experience (e.g. medical / clinical practice)
+        # General clinical experience calculation
         rel_exp_years, rel_excerpts, rel_conf = ExperienceEngine.calculate_experience_years(
             date_entries, domain_keywords=["medical", "clinical", "doctor", "hospital", "clinic", "gp", "general practitioner", "primary care", "officer"]
         )
@@ -45,7 +43,6 @@ class MatchingEngine:
             earned_points = weight * points_multiplier
             total_confidences.append(conf)
 
-            # Accumulate scores
             if category in ["REQUIRED", "KNOCKOUT"]:
                 mandatory_max += weight
                 mandatory_earned += earned_points
@@ -71,7 +68,6 @@ class MatchingEngine:
                 "confidence": conf
             })
 
-        # Calculate percentage matches
         mandatory_pct = (mandatory_earned / mandatory_max * 100.0) if mandatory_max > 0 else 100.0
         preferred_pct = (preferred_earned / preferred_max * 100.0) if preferred_max > 0 else 100.0
 
@@ -102,7 +98,7 @@ class MatchingEngine:
     ) -> Tuple[str, str, str, float, float]:
         req_lower = req_name.lower()
 
-        # Check explicit negative evidence (disqualifying or disclaimed)
+        # Check explicit negative evidence
         if any(neg in cv_text_lower for neg in ["no mbbs", "no mdcn", "unregistered", "missing degree", "no medical license", "non-medical background"]):
             if any(k in req_lower for k in ["mbbs", "mdcn", "medical degree", "license"]):
                 snippet = cls._find_surrounding_text(cv_text, "no ")
@@ -110,7 +106,6 @@ class MatchingEngine:
 
         # Type-specific evaluation
         if req_type == "certification" or "license" in req_lower or "mdcn" in req_lower:
-            # Strict certification / licence evaluation
             if "mdcn" in req_lower or "license" in req_lower:
                 if any(k in cv_text_lower for k in ["mdcn", "medical and dental council", "practicing license", "full registration"]):
                     snippet = cls._find_surrounding_text(cv_text, "mdcn") or cls._find_surrounding_text(cv_text, "license")
@@ -143,14 +138,21 @@ class MatchingEngine:
 
         elif req_type == "experience" or "year" in req_lower or "experience" in req_lower:
             req_years = cls._extract_required_years(req_name)
+            # Call requirement-specific experience evaluation
+            eval_res = ExperienceEngine.evaluate_requirement_specific_experience(req_name, cv_text)
+            req_spec_years = eval_res["relevant_years"]
+            audit_exp = eval_res["audit_explanation"]
+            conf = eval_res["confidence"]
+
             if req_years > 0:
-                if rel_exp >= req_years:
-                    exc_str = "; ".join(rel_excerpts) if rel_excerpts else f"{rel_exp} years relevant experience"
-                    return "DIRECT", "Direct Relevant Experience", f"Calculated {rel_exp} years domain-relevant experience ({exc_str}) meeting {req_years}+ years requirement.", 1.0, 0.95
-                elif total_exp >= req_years:
-                    return "WEAK", "General Unrelated Experience", f"Total career duration is {total_exp} years, but relevant domain experience is only {rel_exp} years vs required {req_years}+ years.", 0.40, 0.80
-                elif rel_exp > 0:
-                    return "WEAK", "Partial Relevant Experience", f"Calculated {rel_exp} years relevant experience vs required {req_years}+ years.", 0.40, 0.70
+                if req_spec_years >= req_years:
+                    return "DIRECT", "Direct Requirement Experience", f"Calculated {req_spec_years} years requirement-specific experience ({audit_exp}) meeting {req_years}+ years requirement.", 1.0, conf
+                elif total_exp >= req_years and req_spec_years < req_years:
+                    return "WEAK", "General Unrelated Experience", f"Total career duration is {total_exp} years, but requirement-specific relevant experience is only {req_spec_years} years vs required {req_years}+ years ({audit_exp}).", 0.40, conf
+                elif req_spec_years > 0:
+                    return "WEAK", "Partial Relevant Experience", f"Calculated {req_spec_years} years requirement-specific experience vs required {req_years}+ years ({audit_exp}).", 0.40, conf
+                else:
+                    return "NOT_DEMONSTRATED", "No Relevant Experience", f"No requirement-specific experience found ({audit_exp}).", 0.0, conf
 
         elif req_type == "location" or "lagos" in req_lower:
             if "lagos" in cv_text_lower or "ikeja" in cv_text_lower or "yaba" in cv_text_lower or "surulere" in cv_text_lower or "lekki" in cv_text_lower or "victoria island" in cv_text_lower:
@@ -159,7 +161,7 @@ class MatchingEngine:
             else:
                 return "NOT_DEMONSTRATED", "No Location Evidence", "CV does not specify residency or location in Lagos.", 0.0, 0.85
 
-        # Fallback to general keyword / synonym matching
+        # Fallback keyword matching
         if req_lower in cv_text_lower:
             snippet = cls._find_surrounding_text(cv_text, req_lower)
             return "DIRECT", "Direct Keyword Match", snippet, 1.0, 0.95

@@ -59,6 +59,7 @@ class DatabaseService:
                 filename TEXT NOT NULL,
                 file_hash TEXT NOT NULL,
                 file_type TEXT NOT NULL,
+                file_bytes BLOB,
                 status TEXT DEFAULT 'PENDING',
                 error_reason TEXT,
                 original_file_hash TEXT,
@@ -178,6 +179,53 @@ class DatabaseService:
                 (batch_id, jd_text, json.dumps(original_reqs), json.dumps(approved_reqs), total_files)
             )
             conn.commit()
+
+    def create_batch_item(
+        self,
+        item_id: str,
+        batch_id: str,
+        filename: str,
+        file_hash: str,
+        file_type: str,
+        file_bytes: bytes,
+        status: str = 'PENDING',
+        error_reason: Optional[str] = None,
+        original_filename: Optional[str] = None
+    ):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """INSERT OR REPLACE INTO batch_items
+                   (item_id, batch_id, filename, file_hash, file_type, file_bytes, status, error_reason, original_filename)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (item_id, batch_id, filename, file_hash, file_type, file_bytes, status, error_reason, original_filename)
+            )
+            conn.commit()
+
+    def get_pending_batch_items(self, batch_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM batch_items WHERE batch_id = ? AND status IN ('PENDING', 'DUPLICATE') ORDER BY item_id ASC LIMIT ?",
+                (batch_id, limit)
+            )
+            return [dict(r) for r in cursor.fetchall()]
+
+    def update_batch_item_status(self, item_id: str, status: str, error_reason: Optional[str] = None):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            if error_reason:
+                cursor.execute("UPDATE batch_items SET status = ?, error_reason = ? WHERE item_id = ?", (status, error_reason, item_id))
+            else:
+                cursor.execute("UPDATE batch_items SET status = ? WHERE item_id = ?", (status, item_id))
+            conn.commit()
+
+    def get_batch_item_counts(self, batch_id: str) -> Dict[str, int]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT status, COUNT(*) as cnt FROM batch_items WHERE batch_id = ? GROUP BY status", (batch_id,))
+            rows = cursor.fetchall()
+            return {r['status']: r['cnt'] for r in rows}
 
     def update_batch_progress(self, batch_id: str, processed: int, failed: int, duplicates: int, skipped: int, status: str = 'PROCESSING'):
         with self._get_connection() as conn:

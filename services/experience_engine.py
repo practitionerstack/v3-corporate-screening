@@ -9,17 +9,20 @@ MONTH_MAP = {
     'nov': 11, 'november': 11, 'dec': 12, 'december': 12
 }
 
+DOMAIN_EQUIVALENCES = {
+    "general_practice": ["general practice", "general practitioner", "general medical practitioner", "primary care", "outpatient clinic", "family medicine", "general medicine", "gp clinic", "gp", "medical officer"],
+    "emergency_medicine": ["emergency medicine", "emergency care", "casualty", "trauma care", "er doctor"],
+    "paediatrics": ["paediatrics", "pediatrics", "child health", "infant care", "children hospital"],
+    "chronic_disease": ["chronic disease", "hypertension", "diabetes", "long-term care"],
+    "software": ["software developer", "software engineer", "programmer", "software development"],
+    "administration": ["hospital administrator", "hr manager", "legal practitioner", "compliance consultant"]
+}
+
 class ExperienceEngine:
     @classmethod
     def extract_date_ranges_with_context(cls, text: str) -> List[Dict[str, Any]]:
-        """
-        Extracts employment date ranges alongside surrounding sentence context (role, employer, description).
-        Returns list of dicts: {start_dt, end_dt, raw_excerpt, context_text, confidence}
-        """
         results = []
         now = datetime.now()
-
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
 
         p1 = re.compile(
             r'\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{4})\s*[\–\—\-to\s]+\s*(Present|Current|Now|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{4}))\b',
@@ -31,8 +34,14 @@ class ExperienceEngine:
             re.IGNORECASE
         )
 
-        for line in lines:
-            for match in p1.finditer(line):
+        # Look at line sections or multi-line blocks per employment entry
+        blocks = text.split('\n\n')
+        for block in blocks:
+            block_clean = " ".join([l.strip() for l in block.splitlines() if l.strip()])
+            if not block_clean:
+                continue
+
+            for match in p1.finditer(block_clean):
                 m1, y1, end_str, y2 = match.groups()
                 start_month = MONTH_MAP.get(m1.lower(), 1)
                 start_year = int(y1)
@@ -51,11 +60,11 @@ class ExperienceEngine:
                         "start_dt": start_dt,
                         "end_dt": end_dt,
                         "raw_excerpt": match.group(0),
-                        "context_text": line,
+                        "context_text": block_clean,
                         "confidence": 1.0
                     })
 
-            for match in p2.finditer(line):
+            for match in p2.finditer(block_clean):
                 y1_str, end_str = match.groups()
                 start_year = int(y1_str)
                 start_dt = datetime(start_year, 1, 1)
@@ -72,18 +81,132 @@ class ExperienceEngine:
                         "start_dt": start_dt,
                         "end_dt": end_dt,
                         "raw_excerpt": match.group(0),
-                        "context_text": line,
+                        "context_text": block_clean,
                         "confidence": 0.75
                     })
 
         return results
 
     @classmethod
+    def evaluate_record_relevance(cls, req_name: str, context_text: str) -> Tuple[str, str]:
+        req_lower = req_name.lower()
+        ctx_lower = context_text.lower()
+
+        # Non-medical domain exclusions
+        if any(unrel in ctx_lower for unrel in DOMAIN_EQUIVALENCES["software"] + DOMAIN_EQUIVALENCES["administration"]):
+            if any(med_req in req_lower for med_req in ["medical", "doctor", "gp", "general practice", "clinical", "emergency", "paediatric"]):
+                if not any(med_term in ctx_lower for med_term in ["mbbs", "medical officer", "doctor", "clinic", "hospital", "general practitioner", "gp"]):
+                    return "NOT_RELEVANT", f"Role '{context_text[:50]}' is in non-medical domain."
+
+        # General Practice / Primary Care matching
+        if any(k in req_lower for k in ["general practice", "general medical practice", "gp", "primary care", "outpatient", "post-nysc"]):
+            if any(term in ctx_lower for term in ["general practitioner", "general medical practitioner", "gp clinic", "general practice"]):
+                return "DIRECT", f"Direct title match in '{context_text[:50]}'"
+            if any(term in ctx_lower for term in ["primary care", "family medicine", "outpatient", "clinical practice"]):
+                return "HIGHLY_RELEVANT", f"Highly relevant primary care role in '{context_text[:50]}'"
+            if "medical officer" in ctx_lower or re.search(r'\bgp\b', ctx_lower):
+                if any(resp in ctx_lower for resp in ["primary care", "outpatient", "diagnosis", "consultation", "general practice", "clinical"]):
+                    return "HIGHLY_RELEVANT", f"Medical Officer role with explicit primary care responsibilities in '{context_text[:50]}'"
+                return "PARTIALLY_RELEVANT", f"Medical Officer role in '{context_text[:50]}'"
+
+        # Emergency Medicine
+        if "emergency" in req_lower or "trauma" in req_lower or "casualty" in req_lower:
+            if any(term in ctx_lower for term in ["emergency", "casualty", "trauma", "er care"]):
+                return "DIRECT", f"Direct emergency medicine match in '{context_text[:50]}'"
+
+        # Paediatrics
+        if "paediatric" in req_lower or "pediatric" in req_lower or "child" in req_lower:
+            if any(term in ctx_lower for term in ["paediatric", "pediatric", "child health", "infant"]):
+                return "DIRECT", f"Direct paediatric care match in '{context_text[:50]}'"
+
+        # Keyword overlap fallback
+        req_words = [w for w in re.findall(r'\b\w{4,}\b', req_lower) if w not in ["years", "year", "experience", "minimum", "required", "postnysc"]]
+        if req_words:
+            matches = [w for w in req_words if w in ctx_lower]
+            if len(matches) == len(req_words):
+                return "HIGHLY_RELEVANT", f"Context matches requirement keywords in '{context_text[:50]}'"
+            elif len(matches) > 0:
+                return "PARTIALLY_RELEVANT", f"Context partially matches requirement keywords in '{context_text[:50]}'"
+
+        return "LOW_RELEVANCE", f"Low contextual relevance in '{context_text[:50]}'"
+
+    @classmethod
+    def evaluate_requirement_specific_experience(cls, req_name: str, cv_text: str) -> Dict[str, Any]:
+        date_entries = cls.extract_date_ranges_with_context(cv_text)
+        if not date_entries:
+            return {
+                "relevant_years": 0.0,
+                "record_audits": [],
+                "confidence": 0.0,
+                "audit_explanation": "No dated employment records extracted from CV."
+            }
+
+        relevant_intervals = []
+        record_audits = []
+        confidences = []
+
+        for entry in date_entries:
+            ctx = entry["context_text"]
+            rel_class, explanation = cls.evaluate_record_relevance(req_name, ctx)
+
+            is_included = rel_class in ["DIRECT", "HIGHLY_RELEVANT", "PARTIALLY_RELEVANT"]
+
+            dur_days = (entry["end_dt"] - entry["start_dt"]).days
+            dur_years = round(dur_days / 365.25, 1)
+
+            audit_item = {
+                "raw_excerpt": entry["raw_excerpt"],
+                "context_text": ctx,
+                "start_dt": entry["start_dt"],
+                "end_dt": entry["end_dt"],
+                "duration_years": dur_years,
+                "relevance_classification": rel_class,
+                "explanation": explanation,
+                "included": is_included,
+                "confidence": entry["confidence"]
+            }
+            record_audits.append(audit_item)
+
+            if is_included:
+                relevant_intervals.append((entry["start_dt"], entry["end_dt"]))
+                confidences.append(entry["confidence"])
+
+        if not relevant_intervals:
+            return {
+                "relevant_years": 0.0,
+                "record_audits": record_audits,
+                "confidence": 0.0,
+                "audit_explanation": f"No employment records met relevance threshold for '{req_name}'."
+            }
+
+        sorted_intervals = sorted(relevant_intervals, key=lambda x: x[0])
+        merged = []
+        cur_start, cur_end = sorted_intervals[0]
+
+        for next_start, next_end in sorted_intervals[1:]:
+            if next_start <= cur_end:
+                cur_end = max(cur_end, next_end)
+            else:
+                merged.append((cur_start, cur_end))
+                cur_start, cur_end = next_start, next_end
+        merged.append((cur_start, cur_end))
+
+        total_days = sum((end - start).days for start, end in merged)
+        rel_years = round(total_days / 365.25, 1)
+        avg_conf = round(sum(confidences) / len(confidences), 2) if confidences else 0.80
+
+        explanation_parts = [f"{a['relevance_classification']} [{a['duration_years']} yrs]: {a['explanation']}" for a in record_audits if a['included']]
+        audit_explanation = f"Total non-overlapping relevant experience: {rel_years} years ({'; '.join(explanation_parts)})"
+
+        return {
+            "relevant_years": rel_years,
+            "record_audits": record_audits,
+            "confidence": avg_conf,
+            "audit_explanation": audit_explanation
+        }
+
+    @classmethod
     def calculate_experience_years(cls, date_entries: List[Dict[str, Any]], domain_keywords: List[str] = None) -> Tuple[float, List[str], float]:
-        """
-        Deduplicates overlapping date ranges.
-        If domain_keywords supplied, filters to entries matching domain context to compute RELEVANT EXPERIENCE.
-        """
         if not date_entries:
             return 0.0, [], 0.0
 
@@ -94,7 +217,6 @@ class ExperienceEngine:
                 ctx = entry.get("context_text", "").lower()
                 if any(kw in ctx for kw in kw_lower):
                     filtered.append(entry)
-            # If domain filtering matches nothing, fallback to empty
         else:
             filtered = date_entries
 

@@ -11,8 +11,7 @@ from services.auth_service import AuthService
 from services.extraction_service import ExtractionService
 from services.jd_service import JDService
 from services.cv_service import CVService
-from services.matching_engine import MatchingEngine
-from services.ranking_service import RankingService
+from services.batch_processing_service import BatchProcessingService
 from reports.excel_report import ExcelReportGenerator
 from reports.html_report import HTMLReportGenerator
 from reports.pdf_report import PDFReportGenerator
@@ -38,9 +37,10 @@ st.markdown("""
 def get_services():
     db = DatabaseService()
     auth = AuthService(db)
-    return db, auth
+    batch_service = BatchProcessingService(db)
+    return db, auth, batch_service
 
-db_service, auth_service = get_services()
+db_service, auth_service, batch_service = get_services()
 
 if "user" not in st.session_state:
     st.session_state.user = None
@@ -238,103 +238,15 @@ with tab_screening:
                 st.session_state.current_batch_id = batch_id
 
                 orig_reqs = getattr(st.session_state, "original_jd_requirements", st.session_state.jd_requirements)
-                db_service.create_batch(batch_id, getattr(st.session_state, "current_jd_text", ""), orig_reqs, st.session_state.jd_requirements, len(files_to_process))
+                batch_service.initialize_batch(batch_id, getattr(st.session_state, "current_jd_text", ""), orig_reqs, st.session_state.jd_requirements, files_to_process)
 
                 progress_bar = st.progress(0)
                 status_text = st.empty()
 
-                seen_hashes = {} # file_hash -> filename
-                processed_count = 0
-                failed_count = 0
-                duplicate_count = 0
-                skipped_count = 0
-
-                processed_candidates = []
-
-                for i, file_info in enumerate(files_to_process):
-                    filename = file_info["filename"]
-                    status_text.text(f"Processing candidate ({i+1}/{len(files_to_process)}): {filename}...")
-
-                    ext_res = ExtractionService.extract_document(filename, file_info["file_bytes"])
-                    f_hash = ext_res["file_hash"]
-
-                    is_dup = False
-                    orig_filename = None
-                    if f_hash in seen_hashes:
-                        is_dup = True
-                        orig_filename = seen_hashes[f_hash]
-                        duplicate_count += 1
-                        db_service.add_processing_issue(batch_id, filename, "DUPLICATE_FILE", f"Exact SHA-256 duplicate of original file '{orig_filename}'")
-                    else:
-                        seen_hashes[f_hash] = filename
-
-                    candidate_uid = f"{batch_id}_CAND-{i+1:03d}"
-
-                    if ext_res["extraction_status"] == "FAILED":
-                        failed_count += 1
-                        db_service.add_processing_issue(batch_id, filename, "EXTRACTION_FAILURE", ext_res.get("error_reason", "Extraction failed"))
-                        cand_entry = {
-                            "candidate_id": candidate_uid,
-                            "batch_id": batch_id,
-                            "filename": filename,
-                            "file_hash": f_hash,
-                            "file_type": ext_res["file_type"],
-                            "extraction_status": "FAILED",
-                            "error_reason": ext_res.get("error_reason"),
-                            "overall_score": 0.0,
-                            "knockout_failed": True,
-                            "is_duplicate": is_dup,
-                            "duplicate_of": orig_filename
-                        }
-                    elif is_dup:
-                        cand_entry = {
-                            "candidate_id": candidate_uid,
-                            "batch_id": batch_id,
-                            "filename": filename,
-                            "file_hash": f_hash,
-                            "file_type": ext_res["file_type"],
-                            "extraction_status": "DUPLICATE",
-                            "error_reason": f"Exact SHA-256 duplicate of '{orig_filename}'",
-                            "overall_score": 0.0,
-                            "knockout_failed": False,
-                            "is_duplicate": True,
-                            "duplicate_of": orig_filename
-                        }
-                    else:
-                        processed_count += 1
-                        parsed_cv = CVService.parse_cv(ext_res["extracted_text"])
-                        eval_res = MatchingEngine.evaluate_candidate(parsed_cv, st.session_state.jd_requirements)
-
-                        cand_entry = {
-                            "candidate_id": candidate_uid,
-                            "batch_id": batch_id,
-                            "filename": filename,
-                            "file_hash": f_hash,
-                            "file_type": ext_res["file_type"],
-                            "extraction_status": ext_res["extraction_status"],
-                            "error_reason": ext_res.get("error_reason"),
-                            "parsed_data": parsed_cv,
-                            "evaluation_data": eval_res,
-                            "overall_score": eval_res["overall_score"],
-                            "knockout_failed": eval_res["knockout_failed"],
-                            "is_duplicate": False,
-                            "duplicate_of": None
-                        }
-
-                    db_service.save_candidate_result(cand_entry)
-                    processed_candidates.append(cand_entry)
-
-                    db_service.update_batch_progress(batch_id, processed_count, failed_count, duplicate_count, skipped_count, 'PROCESSING')
-                    progress_bar.progress((i + 1) / len(files_to_process))
-
-                # Final candidate ranking
-                ranked_cands = RankingService.rank_candidates(processed_candidates)
-                for c in ranked_cands:
-                    db_service.save_candidate_result(c)
-
-                db_service.update_batch_progress(batch_id, processed_count, failed_count, duplicate_count, skipped_count, 'COMPLETED')
+                summary = batch_service.process_entire_batch(batch_id, chunk_size=chunk_size)
+                progress_bar.progress(1.0)
                 status_text.text("Batch Screening Complete!")
-                st.success(f"Batch completed! Total Submitted: {len(files_to_process)} | Processed Unique: {processed_count} | Duplicates Excluded: {duplicate_count} | Failures: {failed_count}.")
+                st.success(f"Batch completed! Total Submitted: {summary['total_submitted']} | Processed Unique: {summary['completed']} | Duplicates Excluded: {summary['duplicates']} | Failures: {summary['failed']}.")
 
 # -------------------------------------------------------------------
 # TAB 3: AUDIT & EXPORT REPORTS
@@ -344,19 +256,20 @@ with tab_reports:
         st.info("No active batch results. Please run batch screening in Tab 2.")
     else:
         batch_id = st.session_state.current_batch_id
-        batch_info = db_service.get_batch(batch_id)
-        candidates = db_service.get_batch_candidates(batch_id, include_duplicates=False)
-        issues = db_service.get_processing_issues(batch_id)
+        summary = batch_service.get_batch_summary(batch_id)
+        batch_info = summary["batch_info"]
+        candidates = summary["candidates"]
+        issues = summary["issues"]
 
         st.subheader("Executive Candidate Ranking Dashboard & Audit Reconciliation")
         st.write(f"**Batch ID:** `{batch_id}` | **Anonymization Mode:** `{'ENABLED' if st.session_state.anonymize_mode else 'DISABLED'}`")
 
         # Reconciliation Overview
         m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Total Submitted", batch_info.get("total_files", 0))
-        m2.metric("Unique Ranked", len(candidates))
-        m3.metric("Duplicates Excluded", batch_info.get("duplicate_files", 0))
-        m4.metric("Failed Files", batch_info.get("failed_files", 0))
+        m1.metric("Total Submitted", summary.get("total_submitted", 0))
+        m2.metric("Unique Ranked", summary.get("ranked_candidates_count", 0))
+        m3.metric("Duplicates Excluded", summary.get("duplicates", 0))
+        m4.metric("Failed Files", summary.get("failed", 0))
         m5.metric("Knockout Failures", len([c for c in candidates if c.get("knockout_failed")]))
 
         display_candidates = []
