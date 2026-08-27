@@ -23,7 +23,7 @@ def test_requirement_specific_experience_test_a():
 
 # TEST B: 2 years GP + 5 years unrelated software engineering
 def test_requirement_specific_experience_test_b():
-    cv_text = "General Medical Practitioner from Jan 2022 - Dec 2023. Software Developer from Jan 2017 - Dec 2021."
+    cv_text = "General Medical Practitioner from Jan 2022 - Dec 2023.\nSoftware Developer from Jan 2017 - Dec 2021."
     res = ExperienceEngine.evaluate_requirement_specific_experience("5 years General Medical Practice", cv_text)
     assert 1.8 <= res["relevant_years"] <= 2.2
 
@@ -42,11 +42,11 @@ def test_requirement_specific_experience_test_d():
 
 # TEST E: Overlapping relevant jobs
 def test_requirement_specific_experience_test_e():
-    cv_text = "GP Clinic A: Jan 2020 - Dec 2022. Primary Care Clinic B: Jan 2021 - Dec 2023."
+    cv_text = "GP Clinic A from Jan 2020 - Dec 2022.\nPrimary Care Clinic B from Jan 2021 - Dec 2023."
     res = ExperienceEngine.evaluate_requirement_specific_experience("5 years General Medical Practice", cv_text)
     assert 3.8 <= res["relevant_years"] <= 4.2
 
-# TEST F: Ambiguous dates confidence reduction
+# TEST F: Ambiguous employment dates
 def test_requirement_specific_experience_test_f():
     cv_text = "General Practitioner from 2020 - 2022."
     res = ExperienceEngine.evaluate_requirement_specific_experience("5 years General Medical Practice", cv_text)

@@ -4,7 +4,6 @@ from config.settings import TIER_STRONG, TIER_GOOD, TIER_REVIEW
 class RankingService:
     @classmethod
     def rank_candidates(cls, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        # Filter out duplicates by default
         unique_cands = [c for c in candidates if not c.get("is_duplicate")]
 
         def sort_key(c):
@@ -28,7 +27,7 @@ class RankingService:
                 cand_copy["tier_color"] = "red"
                 ko_reasons = cand_copy.get("evaluation_data", {}).get("knockout_reasons", [])
                 reason_str = f" ({'; '.join(ko_reasons)})" if ko_reasons else ""
-                cand_copy["recommendation"] = f"DISQUALIFIED / DO NOT SHORTLIST - Failed mandatory knockout requirement{reason_str}."
+                cand_copy["recommendation"] = f"KNOCKOUT REQUIREMENT NOT SATISFIED — HUMAN REVIEW REQUIRED{reason_str}."
             elif score >= TIER_STRONG:
                 cand_copy["tier"] = "STRONG MATCH"
                 cand_copy["tier_color"] = "green"

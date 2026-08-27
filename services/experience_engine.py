@@ -10,7 +10,7 @@ MONTH_MAP = {
 }
 
 DOMAIN_EQUIVALENCES = {
-    "general_practice": ["general practice", "general practitioner", "general medical practitioner", "primary care", "outpatient clinic", "family medicine", "general medicine", "gp clinic", "gp", "medical officer"],
+    "general_practice": ["general practice", "general practitioner", "general medical practitioner", "primary care", "outpatient clinic", "family medicine", "general medicine", "gp clinic", "gp"],
     "emergency_medicine": ["emergency medicine", "emergency care", "casualty", "trauma care", "er doctor"],
     "paediatrics": ["paediatrics", "pediatrics", "child health", "infant care", "children hospital"],
     "chronic_disease": ["chronic disease", "hypertension", "diabetes", "long-term care"],
@@ -34,14 +34,10 @@ class ExperienceEngine:
             re.IGNORECASE
         )
 
-        # Look at line sections or multi-line blocks per employment entry
-        blocks = text.split('\n\n')
-        for block in blocks:
-            block_clean = " ".join([l.strip() for l in block.splitlines() if l.strip()])
-            if not block_clean:
-                continue
-
-            for match in p1.finditer(block_clean):
+        # Look at individual lines to associate date with its local line context
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        for line_str in lines:
+            for match in p1.finditer(line_str):
                 m1, y1, end_str, y2 = match.groups()
                 start_month = MONTH_MAP.get(m1.lower(), 1)
                 start_year = int(y1)
@@ -60,11 +56,11 @@ class ExperienceEngine:
                         "start_dt": start_dt,
                         "end_dt": end_dt,
                         "raw_excerpt": match.group(0),
-                        "context_text": block_clean,
+                        "context_text": line_str,
                         "confidence": 1.0
                     })
 
-            for match in p2.finditer(block_clean):
+            for match in p2.finditer(line_str):
                 y1_str, end_str = match.groups()
                 start_year = int(y1_str)
                 start_dt = datetime(start_year, 1, 1)
@@ -81,9 +77,28 @@ class ExperienceEngine:
                         "start_dt": start_dt,
                         "end_dt": end_dt,
                         "raw_excerpt": match.group(0),
-                        "context_text": block_clean,
+                        "context_text": line_str,
                         "confidence": 0.75
                     })
+
+        # Fallback if no per-line date matches found
+        if not results:
+            for match in p1.finditer(text):
+                m1, y1, end_str, y2 = match.groups()
+                start_month = MONTH_MAP.get(m1.lower(), 1)
+                start_year = int(y1)
+                start_dt = datetime(start_year, start_month, 1)
+                end_dt = now if end_str.lower() in ['present', 'current', 'now'] else datetime(int(y2), MONTH_MAP.get(end_str.split()[0].lower(), 12), 28)
+                m_start = match.start()
+                c_start = max(0, m_start - 100)
+                c_end = min(len(text), match.end() + 250)
+                results.append({
+                    "start_dt": start_dt,
+                    "end_dt": end_dt,
+                    "raw_excerpt": match.group(0),
+                    "context_text": text[c_start:c_end].replace('\n', ' ').strip(),
+                    "confidence": 1.0
+                })
 
         return results
 
@@ -92,11 +107,11 @@ class ExperienceEngine:
         req_lower = req_name.lower()
         ctx_lower = context_text.lower()
 
-        # Non-medical domain exclusions
-        if any(unrel in ctx_lower for unrel in DOMAIN_EQUIVALENCES["software"] + DOMAIN_EQUIVALENCES["administration"]):
-            if any(med_req in req_lower for med_req in ["medical", "doctor", "gp", "general practice", "clinical", "emergency", "paediatric"]):
-                if not any(med_term in ctx_lower for med_term in ["mbbs", "medical officer", "doctor", "clinic", "hospital", "general practitioner", "gp"]):
-                    return "NOT_RELEVANT", f"Role '{context_text[:50]}' is in non-medical domain."
+        has_medical = any(med_term in ctx_lower for med_term in ["mbbs", "medical officer", "doctor", "clinic", "hospital", "general practitioner", "gp", "medical", "outpatient", "patient", "clinical"])
+        has_unrelated = any(unrel in ctx_lower for unrel in DOMAIN_EQUIVALENCES["software"] + DOMAIN_EQUIVALENCES["administration"])
+
+        if has_unrelated and not has_medical:
+            return "NOT_RELEVANT", f"Role '{context_text[:50]}' is in non-medical domain."
 
         # General Practice / Primary Care matching
         if any(k in req_lower for k in ["general practice", "general medical practice", "gp", "primary care", "outpatient", "post-nysc"]):
@@ -105,7 +120,7 @@ class ExperienceEngine:
             if any(term in ctx_lower for term in ["primary care", "family medicine", "outpatient", "clinical practice"]):
                 return "HIGHLY_RELEVANT", f"Highly relevant primary care role in '{context_text[:50]}'"
             if "medical officer" in ctx_lower or re.search(r'\bgp\b', ctx_lower):
-                if any(resp in ctx_lower for resp in ["primary care", "outpatient", "diagnosis", "consultation", "general practice", "clinical"]):
+                if any(resp in ctx_lower for resp in ["primary care", "outpatient", "diagnosis", "consultation", "general practice", "clinical", "disease", "hospital"]):
                     return "HIGHLY_RELEVANT", f"Medical Officer role with explicit primary care responsibilities in '{context_text[:50]}'"
                 return "PARTIALLY_RELEVANT", f"Medical Officer role in '{context_text[:50]}'"
 
@@ -119,7 +134,6 @@ class ExperienceEngine:
             if any(term in ctx_lower for term in ["paediatric", "pediatric", "child health", "infant"]):
                 return "DIRECT", f"Direct paediatric care match in '{context_text[:50]}'"
 
-        # Keyword overlap fallback
         req_words = [w for w in re.findall(r'\b\w{4,}\b', req_lower) if w not in ["years", "year", "experience", "minimum", "required", "postnysc"]]
         if req_words:
             matches = [w for w in req_words if w in ctx_lower]

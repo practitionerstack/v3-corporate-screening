@@ -1,8 +1,8 @@
 import os
 
 APP_TITLE = "Opportunity Hub CV Screener"
-APP_VERSION = "v3.1.1"
-APP_EDITION = "Commercial Reliability Patch"
+APP_VERSION = "v3.1.2"
+APP_EDITION = "Final Micro-Hardening Release"
 APP_SUBTITLE = f"{APP_TITLE} {APP_VERSION} - {APP_EDITION}"
 
 # Database settings

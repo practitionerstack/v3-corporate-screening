@@ -25,3 +25,51 @@ def test_knockout_failure():
     ]
     res = MatchingEngine.evaluate_candidate(parsed_cv, reqs)
     assert res["knockout_failed"]
+
+# TEST A: Explicit negative evidence
+def test_knockout_explicit_negative_evidence():
+    parsed_cv = {
+        "candidate_name": "Applicant Disclaimed Licence",
+        "raw_text": "Medical graduate. No MDCN registration or medical license."
+    }
+    reqs = [
+        {"id": "REQ-001", "name": "MDCN Practicing License", "normalized_name": "mdcn", "category": "KNOCKOUT", "weight": 5.0, "type": "certification"}
+    ]
+    res = MatchingEngine.evaluate_candidate(parsed_cv, reqs)
+    assert res["knockout_failed"]
+    item = res["audit_items"][0]
+    assert item["evidence_type"] == "Explicit Negative Evidence"
+    assert item["status"] == "NOT_DEMONSTRATED"
+
+# TEST B: No / Insufficient evidence
+def test_knockout_insufficient_evidence():
+    parsed_cv = {
+        "candidate_name": "Applicant Omitted Licence",
+        "raw_text": "Medical graduate with clinical experience in Lagos."
+    }
+    reqs = [
+        {"id": "REQ-001", "name": "MDCN Practicing License", "normalized_name": "mdcn", "category": "KNOCKOUT", "weight": 5.0, "type": "certification"}
+    ]
+    res = MatchingEngine.evaluate_candidate(parsed_cv, reqs)
+    assert res["knockout_failed"]
+    item = res["audit_items"][0]
+    assert item["status"] == "NOT_DEMONSTRATED"
+    assert "No valid medical council registration" in item["cv_evidence"]
+
+# TEST C & D: Ranking decision support language
+def test_knockout_decision_support_language():
+    candidates = [{
+        "candidate_id": "CAND-001",
+        "filename": "cand.pdf",
+        "overall_score": 95.0, # High aggregate score
+        "knockout_failed": True,
+        "is_duplicate": False,
+        "evaluation_data": {
+            "mandatory_score": 95.0,
+            "knockout_reasons": ["Failed knockout requirement: 'MDCN Practicing License'"]
+        }
+    }]
+    ranked = RankingService.rank_candidates(candidates)
+    top = ranked[0]
+    assert top["tier"] == "KNOCKOUT FAILED"
+    assert "KNOCKOUT REQUIREMENT NOT SATISFIED — HUMAN REVIEW REQUIRED" in top["recommendation"]

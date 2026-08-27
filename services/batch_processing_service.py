@@ -25,7 +25,6 @@ class BatchProcessingService:
         """
         self.db.create_batch(batch_id, jd_text, original_reqs, approved_reqs, len(files))
 
-        # Check hashes across input batch to identify duplicate files
         seen_hashes = {}
         for idx, file_info in enumerate(files, start=1):
             filename = file_info["filename"]
@@ -65,8 +64,7 @@ class BatchProcessingService:
     def process_next_chunk(self, batch_id: str, chunk_size: int = 50) -> Dict[str, Any]:
         """
         Fetches up to chunk_size PENDING items for the batch and processes them incrementally.
-        Updates item status to COMPLETED, FAILED, or DUPLICATE.
-        Calculates ranking across all COMPLETED candidates when finished or chunk done.
+        Per-candidate exception boundaries ensure any individual file failure marks that item FAILED without interrupting the batch.
         """
         batch_info = self.db.get_batch(batch_id)
         if not batch_info:
@@ -101,46 +99,67 @@ class BatchProcessingService:
                 self.db.update_batch_item_status(item_id, "DUPLICATE")
                 continue
 
-            ext_res = ExtractionService.extract_document(filename, content)
+            try:
+                ext_res = ExtractionService.extract_document(filename, content)
 
-            if ext_res["extraction_status"] == "FAILED":
-                self.db.update_batch_item_status(item_id, "FAILED", error_reason=ext_res.get("error_reason"))
-                self.db.add_processing_issue(batch_id, filename, "EXTRACTION_FAILURE", ext_res.get("error_reason", "Extraction failed"))
+                if ext_res["extraction_status"] == "FAILED":
+                    self.db.update_batch_item_status(item_id, "FAILED", error_reason=ext_res.get("error_reason"))
+                    self.db.add_processing_issue(batch_id, filename, "EXTRACTION_FAILURE", ext_res.get("error_reason", "Extraction failed"))
+                    cand_entry = {
+                        "candidate_id": item_id,
+                        "batch_id": batch_id,
+                        "filename": filename,
+                        "file_hash": f_hash,
+                        "file_type": ext_res["file_type"],
+                        "extraction_status": "FAILED",
+                        "error_reason": ext_res.get("error_reason"),
+                        "overall_score": 0.0,
+                        "knockout_failed": True,
+                        "is_duplicate": False,
+                        "duplicate_of": None
+                    }
+                    self.db.save_candidate_result(cand_entry)
+                else:
+                    parsed_cv = CVService.parse_cv(ext_res["extracted_text"])
+                    eval_res = MatchingEngine.evaluate_candidate(parsed_cv, approved_reqs)
+
+                    cand_entry = {
+                        "candidate_id": item_id,
+                        "batch_id": batch_id,
+                        "filename": filename,
+                        "file_hash": f_hash,
+                        "file_type": ext_res["file_type"],
+                        "extraction_status": ext_res["extraction_status"],
+                        "error_reason": ext_res.get("error_reason"),
+                        "parsed_data": parsed_cv,
+                        "evaluation_data": eval_res,
+                        "overall_score": eval_res["overall_score"],
+                        "knockout_failed": eval_res["knockout_failed"],
+                        "is_duplicate": False,
+                        "duplicate_of": None
+                    }
+                    self.db.save_candidate_result(cand_entry)
+                    self.db.update_batch_item_status(item_id, "COMPLETED")
+
+            except Exception as e:
+                # Per-candidate fault isolation
+                err_msg = f"Unexpected processing exception ({type(e).__name__}): {str(e)}"
+                self.db.update_batch_item_status(item_id, "FAILED", error_reason=err_msg)
+                self.db.add_processing_issue(batch_id, filename, "UNEXPECTED_EXCEPTION", err_msg)
                 cand_entry = {
                     "candidate_id": item_id,
                     "batch_id": batch_id,
                     "filename": filename,
                     "file_hash": f_hash,
-                    "file_type": ext_res["file_type"],
+                    "file_type": item.get("file_type", ".unk"),
                     "extraction_status": "FAILED",
-                    "error_reason": ext_res.get("error_reason"),
+                    "error_reason": err_msg,
                     "overall_score": 0.0,
                     "knockout_failed": True,
                     "is_duplicate": False,
                     "duplicate_of": None
                 }
                 self.db.save_candidate_result(cand_entry)
-            else:
-                parsed_cv = CVService.parse_cv(ext_res["extracted_text"])
-                eval_res = MatchingEngine.evaluate_candidate(parsed_cv, approved_reqs)
-
-                cand_entry = {
-                    "candidate_id": item_id,
-                    "batch_id": batch_id,
-                    "filename": filename,
-                    "file_hash": f_hash,
-                    "file_type": ext_res["file_type"],
-                    "extraction_status": ext_res["extraction_status"],
-                    "error_reason": ext_res.get("error_reason"),
-                    "parsed_data": parsed_cv,
-                    "evaluation_data": eval_res,
-                    "overall_score": eval_res["overall_score"],
-                    "knockout_failed": eval_res["knockout_failed"],
-                    "is_duplicate": False,
-                    "duplicate_of": None
-                }
-                self.db.save_candidate_result(cand_entry)
-                self.db.update_batch_item_status(item_id, "COMPLETED")
 
         # Update batch summary counts
         counts = self.db.get_batch_item_counts(batch_id)
@@ -155,7 +174,7 @@ class BatchProcessingService:
             status=status
         )
 
-        # Re-rank all unique completed/failed candidates in the batch
+        # Re-rank all unique candidates in the batch
         all_candidates = self.db.get_batch_candidates(batch_id, include_duplicates=True)
         ranked = RankingService.rank_candidates(all_candidates)
         for c in ranked:
