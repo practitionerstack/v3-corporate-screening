@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.db
+*.log
+.DS_Store
+
+# Additional build/test ignores
+*.log
+*.db
+.pytest_cache/
+__pycache__/
+*.pyc

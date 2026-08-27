@@ -1,0 +1,191 @@
+import sqlite3
+import json
+import os
+from typing import Optional, List, Dict, Any
+
+class DatabaseService:
+    def __init__(self, db_path: str = "cv_screener_v3.db"):
+        self.db_path = db_path
+        self._init_db()
+
+    def _get_connection(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                is_admin INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """)
+
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_token TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (username) REFERENCES users(username)
+            )
+            """)
+
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS batches (
+                batch_id TEXT PRIMARY KEY,
+                jd_text TEXT NOT NULL,
+                jd_requirements TEXT NOT NULL,
+                status TEXT DEFAULT 'PROCESSING',
+                total_files INTEGER DEFAULT 0,
+                processed_files INTEGER DEFAULT 0,
+                failed_files INTEGER DEFAULT 0,
+                duplicate_files INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """)
+
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS candidates (
+                candidate_id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                file_type TEXT NOT NULL,
+                extraction_status TEXT NOT NULL,
+                error_reason TEXT,
+                parsed_data TEXT,
+                evaluation_data TEXT,
+                overall_score REAL DEFAULT 0.0,
+                knockout_failed INTEGER DEFAULT 0,
+                rank_order INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (batch_id) REFERENCES batches(batch_id)
+            )
+            """)
+            conn.commit()
+
+    def has_any_user(self) -> bool:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) FROM users")
+            return cursor.fetchone()[0] > 0
+
+    def get_user(self, username: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def create_user(self, username: str, password_hash: str, is_admin: bool = False) -> bool:
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "INSERT INTO users (username, password_hash, is_admin) VALUES (?, ?, ?)",
+                    (username, password_hash, 1 if is_admin else 0)
+                )
+                conn.commit()
+                return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def save_session(self, username: str, session_token: str):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT OR REPLACE INTO sessions (session_token, username) VALUES (?, ?)",
+                (session_token, username)
+            )
+            conn.commit()
+
+    def validate_session(self, username: str, session_token: str) -> bool:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT COUNT(*) FROM sessions WHERE session_token = ? AND username = ?",
+                (session_token, username)
+            )
+            return cursor.fetchone()[0] > 0
+
+    def delete_session(self, session_token: str):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM sessions WHERE session_token = ?", (session_token,))
+            conn.commit()
+
+    def create_batch(self, batch_id: str, jd_text: str, jd_requirements: List[Dict[str, Any]], total_files: int):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """INSERT INTO batches (batch_id, jd_text, jd_requirements, total_files)
+                   VALUES (?, ?, ?, ?)""",
+                (batch_id, jd_text, json.dumps(jd_requirements), total_files)
+            )
+            conn.commit()
+
+    def update_batch_progress(self, batch_id: str, processed: int, failed: int, duplicates: int, status: str = 'PROCESSING'):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """UPDATE batches
+                   SET processed_files = ?, failed_files = ?, duplicate_files = ?, status = ?
+                   WHERE batch_id = ?""",
+                (processed, failed, duplicates, status, batch_id)
+            )
+            conn.commit()
+
+    def get_batch(self, batch_id: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM batches WHERE batch_id = ?", (batch_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            data = dict(row)
+            data['jd_requirements'] = json.loads(data['jd_requirements'])
+            return data
+
+    def save_candidate_result(self, candidate_data: Dict[str, Any]):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """INSERT OR REPLACE INTO candidates
+                   (candidate_id, batch_id, filename, file_hash, file_type, extraction_status, error_reason, parsed_data, evaluation_data, overall_score, knockout_failed, rank_order)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    candidate_data['candidate_id'],
+                    candidate_data['batch_id'],
+                    candidate_data['filename'],
+                    candidate_data['file_hash'],
+                    candidate_data['file_type'],
+                    candidate_data['extraction_status'],
+                    candidate_data.get('error_reason'),
+                    json.dumps(candidate_data.get('parsed_data', {})),
+                    json.dumps(candidate_data.get('evaluation_data', {})),
+                    candidate_data.get('overall_score', 0.0),
+                    1 if candidate_data.get('knockout_failed') else 0,
+                    candidate_data.get('rank_order', 0)
+                )
+            )
+            conn.commit()
+
+    def get_batch_candidates(self, batch_id: str) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM candidates WHERE batch_id = ? ORDER BY rank_order ASC, overall_score DESC", (batch_id,))
+            rows = cursor.fetchall()
+            results = []
+            for r in rows:
+                item = dict(r)
+                if item['parsed_data']:
+                    item['parsed_data'] = json.loads(item['parsed_data'])
+                if item['evaluation_data']:
+                    item['evaluation_data'] = json.loads(item['evaluation_data'])
+                item['knockout_failed'] = bool(item['knockout_failed'])
+                results.append(item)
+            return results
